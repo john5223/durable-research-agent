@@ -10,10 +10,26 @@ import {
   tool
 } from "ai";
 import { z } from "zod";
+import {
+  getChatModel,
+  LOCAL_CHAT_MODEL,
+  resolveRequestedChatModel
+} from "./chat-models";
+import { isLocalAIEnabled, localGemma } from "./local-ai";
+import { terminateSessionWorkflows } from "./session-workflows";
 
 export class ChatAgent extends AIChatAgent<Env> {
+  private deletingSession = false;
+  private readonly pendingWorkflowStarts = new Set<Promise<string>>();
   maxPersistedMessages = 100;
   chatRecovery = true;
+  initialState = {
+    workflowStatus: "idle",
+    workflowId: null as string | null,
+    task: null as string | null,
+    progress: null as unknown,
+    result: null as unknown
+  };
   // Wait for MCP connections to be re-established after hibernation before
   // processing a message, so MCP tools aren't intermittently missing.
   waitForMcpConnections = true;
@@ -46,15 +62,49 @@ export class ChatAgent extends AIChatAgent<Env> {
     await this.removeMcpServer(serverId);
   }
 
+  @callable()
+  async deleteSessionData() {
+    if (this.deletingSession)
+      throw new Error("Session deletion is in progress.");
+    this.deletingSession = true;
+    this.abortAllRequests("Session is being deleted.");
+    try {
+      await Promise.all(this.pendingWorkflowStarts);
+      await terminateSessionWorkflows(this);
+      await this.destroy();
+    } catch (error) {
+      this.deletingSession = false;
+      throw error;
+    }
+  }
+
   async onChatMessage(_onFinish: unknown, options?: OnChatMessageOptions) {
+    if (this.deletingSession)
+      throw new Error("Session deletion is in progress.");
+    const requestedModel = options?.body?.model;
+    const localEnabled = isLocalAIEnabled(this.env);
+    const selectedModel = resolveRequestedChatModel(
+      requestedModel,
+      localEnabled
+    );
+    const useLocal = selectedModel.id === LOCAL_CHAT_MODEL.id;
+    console.info(
+      "Chat inference:",
+      useLocal ? "Docker Model Runner" : "Workers AI",
+      selectedModel.id
+    );
     const mcpTools = this.mcp.getAITools();
-    const workersai = createWorkersAI({ binding: this.env.AI });
+    const model = useLocal
+      ? localGemma()
+      : createWorkersAI({ binding: this.env.AI })(selectedModel.id, {
+          sessionAffinity: this.sessionAffinity
+        });
 
     const result = streamText({
-      model: workersai("@cf/google/gemma-4-26b-a4b-it", {
-        sessionAffinity: this.sessionAffinity
-      }),
-      system: `You are a helpful assistant that can understand images. You can check the weather, get the user's timezone, run calculations, and schedule tasks. When users share images, describe what you see and answer questions about them.
+      model,
+      system: `You are a durable research agent that compares GitHub repositories. This chat request is using ${useLocal ? `the local Docker Model Runner model ${LOCAL_CHAT_MODEL.id} on the app's host` : `the Cloudflare Workers AI model ${selectedModel.id}`}. Describe the current chat model and hosting accurately when asked; do not infer your hosting from your training.
+
+When the user asks for research or a comparison, use the startResearch tool to launch the durable workflow. Summarize the workflow status and final result clearly.
 
 ${getSchedulePrompt({ date: new Date() })}
 
@@ -68,6 +118,58 @@ If the user asks to schedule a task, use the schedule tool to schedule the task.
       tools: {
         // MCP tools from connected servers
         ...mcpTools,
+
+        getResearchStatus: tool({
+          description:
+            "Get the status and final output of a previously started durable research workflow.",
+          inputSchema: z.object({
+            instanceId: z
+              .string()
+              .describe("Workflow instance ID returned by startResearch")
+          }),
+          execute: async ({ instanceId }) => {
+            const status = await this.getWorkflowStatus(
+              "RESEARCH_WORKFLOW",
+              instanceId
+            );
+            return status;
+          }
+        }),
+
+        startResearch: tool({
+          description:
+            "Start a durable GitHub repository research workflow for the user's task.",
+          inputSchema: z.object({
+            task: z.string().describe("Repository comparison or research task")
+          }),
+          execute: async ({ task }) => {
+            if (this.deletingSession) {
+              throw new Error("Session deletion is in progress.");
+            }
+            const start = this.runWorkflow("RESEARCH_WORKFLOW", {
+              task,
+              modelId: selectedModel.id
+            });
+            this.pendingWorkflowStarts.add(start);
+            let instanceId: string;
+            try {
+              instanceId = await start;
+            } finally {
+              this.pendingWorkflowStarts.delete(start);
+            }
+            if (this.deletingSession)
+              throw new Error("Session deletion is in progress.");
+            this.setState({
+              workflowStatus: "running",
+              workflowId: instanceId,
+              task
+            });
+            return {
+              instanceId,
+              status: "started"
+            };
+          }
+        }),
 
         // Server-side tool: runs automatically on the server
         getWeather: tool({
@@ -202,13 +304,111 @@ If the user asks to schedule a task, use the schedule tool to schedule the task.
       })
     );
   }
+
+  async onWorkflowProgress(
+    _workflowName: string,
+    instanceId: string,
+    progress: unknown
+  ) {
+    this.setState({
+      workflowStatus: "running",
+      workflowId: instanceId,
+      progress
+    });
+  }
+
+  async onWorkflowComplete(
+    _workflowName: string,
+    instanceId: string,
+    result?: unknown
+  ) {
+    this.setState({
+      workflowStatus: "complete",
+      workflowId: instanceId,
+      progress: null,
+      result
+    });
+  }
 }
 
 export default {
   async fetch(request: Request, env: Env) {
+    const url = new URL(request.url);
+    if (request.method === "GET" && url.pathname === "/api/runtime") {
+      return Response.json(
+        { localEnabled: isLocalAIEnabled(env) },
+        { headers: { "Cache-Control": "no-store" } }
+      );
+    }
+    if (request.method === "POST" && url.pathname === "/api/transcribe") {
+      if (
+        isLocalAIEnabled(env) &&
+        !getChatModel(request.headers.get("X-Chat-Model"))
+      ) {
+        return Response.json(
+          { error: "Select a cloud model to use cloud transcription." },
+          { status: 403 }
+        );
+      }
+      if (request.headers.get("content-length")) {
+        const contentLength = Number(request.headers.get("content-length"));
+        if (contentLength > 10 * 1024 * 1024) {
+          return Response.json(
+            { error: "Recording is too large. Keep the message under 10 MB." },
+            { status: 413 }
+          );
+        }
+      }
+
+      try {
+        const audio = await request.arrayBuffer();
+        if (audio.byteLength === 0) {
+          return Response.json(
+            { error: "No audio was received." },
+            { status: 400 }
+          );
+        }
+
+        const bytes = new Uint8Array(audio);
+        let binary = "";
+        for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+          binary += String.fromCharCode(
+            ...bytes.subarray(offset, offset + 0x8000)
+          );
+        }
+        const base64 = btoa(binary);
+        const result = await env.AI.run("@cf/openai/whisper-large-v3-turbo", {
+          audio: base64,
+          task: "transcribe",
+          vad_filter: true
+        });
+        const text =
+          typeof result === "object" &&
+          result !== null &&
+          "text" in result &&
+          typeof result.text === "string"
+            ? result.text.trim()
+            : "";
+        return Response.json({ text });
+      } catch (error) {
+        console.error("Voice transcription failed:", error);
+        return Response.json(
+          {
+            error:
+              error instanceof Error
+                ? `Speech transcription failed: ${error.message}`
+                : "Speech transcription failed."
+          },
+          { status: 500 }
+        );
+      }
+    }
+
     return (
       (await routeAgentRequest(request, env)) ||
       new Response("Not found", { status: 404 })
     );
   }
 } satisfies ExportedHandler<Env>;
+
+export { ResearchWorkflow } from "./workflow";

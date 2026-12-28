@@ -1,12 +1,110 @@
-# Agent Starter
+# Durable Research Agent
 
-![npm i agents command](./npm-agents-banner.svg)
+An AI-powered Cloudflare application with chat, voice input and spoken responses, selectable local and cloud AI models, durable workflows, and persistent state.
 
-<a href="https://deploy.workers.cloudflare.com/?url=https://github.com/cloudflare/agents-starter"><img src="https://deploy.workers.cloudflare.com/button" alt="Deploy to Cloudflare"/></a>
+## Features
 
-A starter template for building AI chat agents on Cloudflare, powered by the [Agents SDK](https://developers.cloudflare.com/agents/).
+- Persistent real-time chat backed by Durable Objects
+- Workers AI synthesis with no third-party model key
+- Durable GitHub search and repository-detail steps
+- Automatic retry and checkpointed workflow execution
+- Live progress updates broadcast to the browser
+- Persistent workflow status and final results
+- Voice input with Workers AI Whisper transcription
+- Optional spoken assistant responses through browser text-to-speech
+- Choose and preview available Google browser voices for spoken responses.
+  The automatic choice prefers Google UK English Female, then another Google
+  voice, and falls back to a device voice if no Google voice is available.
+  Voice availability depends on your browser; online voices may send text to
+  their provider.
+- Multiple browser-created research sessions, isolated by Durable Object name
+- Move the desktop session sidebar to the left or right; the choice is saved
+  in this browser.
+- Rename or delete sessions; deletion stops active research workflows and clears
+  their agent and chat state. Separate Cloudflare Workflow records may remain.
+- Per-session selection of supported Workers AI chat models with published token rates
+- Tool approval and scheduled-task patterns from the Agents Starter
 
-Uses Workers AI (no API key required), with tools for weather, timezone detection, calculations with approval, task scheduling, and vision (image input).
+## Run locally
+
+Cloudflare authentication is required because this project uses the Workers AI remote binding.
+
+```bash
+npx wrangler login
+npm install
+npm run dev
+```
+
+Open the local URL printed by Vite.
+
+The chat model selector shows Cloudflare's published USD rates per million input
+and output tokens, checked on 2026-12-28. These are usage rates, not a per-chat
+estimate: Workers AI includes 10,000 Neurons per day across models, and paid
+usage above that allowance is billed in Neurons. Rates can change; consult the
+[current pricing](https://developers.cloudflare.com/workers-ai/platform/pricing/).
+Workflow analysis uses Llama 3.3 70B separately; transcription and other
+Cloudflare resources may also incur charges. The selected model is saved with
+the session list in this browser, not synchronized across devices.
+
+### Local Docker Gemma
+
+For local development, enable Docker Model Runner's host TCP endpoint and ensure
+`docker.io/ai/gemma4:E4B` appears in `docker model ls`. Add
+`LOCAL_AI_ENABLED=true` to the ignored `.dev.vars` file, then restart
+`npm run dev`. The app connects to
+`http://127.0.0.1:12434/engines/v1` and defaults each session to local Gemma.
+Local chat and research analysis do not call Workers AI. Keep the model endpoint
+private: Docker Model Runner does not require authentication by default.
+
+Cloud models remain available in the selector; selecting one opts that session
+into cloud inference and its displayed rates. Cloud research analysis uses the
+separate Llama 3.3 model described below. Voice input uses Workers AI
+transcription and is disabled while local Gemma is selected; browser speech
+output remains available. Other Cloudflare services and local computing may
+still have costs. The local option is not a deployed-Worker connection and
+requires the Docker service on the same host as the local Worker.
+
+Example prompt:
+
+```text
+Compare open-source LLM projects suitable for a small Cloudflare agent.
+```
+
+## Voice
+
+Select the microphone button to record a spoken question. Recording is stopped
+with the stop button, then the audio is sent to the authenticated Workers AI
+`@cf/openai/whisper-large-v3-turbo` transcription model. The transcript is
+submitted as a normal chat message.
+
+Select the speaker button to turn browser text-to-speech replies on or off.
+Spoken replies use the browser's `SpeechSynthesis` voice; no separate TTS service
+is configured. Microphone audio is limited to 10 MB and is not persisted by the
+app.
+
+## Build
+
+```bash
+npm run types
+npm run check
+npm run dev
+```
+
+## Deploy
+
+```bash
+npm run deploy
+```
+
+The deploy command runs Vite, creates the production asset bundle, and uses
+`wrangler deploy` to deploy the Worker. Cloudflare uses `wrangler.jsonc` to
+create or bind the `AI`, `ChatAgent` Durable Object, and `RESEARCH_WORKFLOW`
+resources. The static application is served from the assets directory.
+
+After deployment, Cloudflare provides a `workers.dev` URL unless a custom
+domain is configured. Add that URL and the public repository URL to project
+documentation. Public deployment requires explicit approval and should be
+checked against account billing and free-plan usage first.
 
 ## Quick start
 
