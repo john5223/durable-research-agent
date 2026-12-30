@@ -2,6 +2,12 @@
 
 An AI-powered Cloudflare application with chat, voice input and spoken responses, selectable local and cloud AI models, durable workflows, and persistent state.
 
+## Demo screenshot
+
+![Durable Research Agent responding to "What's the weather in Paris?"](./screenshots/weather-paris.png)
+
+> The weather response shown uses sample data from the demo tool; it is not a live forecast.
+
 ## Features
 
 - Persistent real-time chat backed by Durable Objects
